@@ -1,0 +1,159 @@
+###############################################################################
+# Argo Rollouts – Canary Strategy for event-ingestion service
+# Rollout: 10% → 50% → 100%  with automated analysis at each step
+###############################################################################
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  name: event-ingestion
+  namespace: event-ingestion
+  annotations:
+    eventsplatform.com/team: platform
+    eventsplatform.com/oncall-runbook: "https://wiki.eventsplatform.com/runbooks/event-ingestion"
+spec:
+  replicas: 20
+  selector:
+    matchLabels:
+      app: event-ingestion
+  template:
+    metadata:
+      labels:
+        app: event-ingestion
+        version: "{{ .Values.image.tag }}"
+    spec:
+      # Only run on On-Demand nodes (stateful, latency-sensitive)
+      nodeSelector:
+        eventsplatform.com/node-pool: on-demand
+      tolerations:
+        - key: "workload-type"
+          operator: "Equal"
+          value: "system"
+          effect: "NoSchedule"
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: event-ingestion
+      containers:
+        - name: event-ingestion
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          ports:
+            - containerPort: 8080
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "512Mi"
+            limits:
+              cpu: "2"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 15
+          # Secrets are NOT in YAML — injected by External Secrets Operator
+          # See: kubernetes/manifests/external-secret.yaml
+          envFrom:
+            - secretRef:
+                name: event-ingestion-secrets  # created by ESO from AWS Secrets Manager
+
+  strategy:
+    canary:
+      # Canary traffic is split at the Service level via subset labels
+      canaryService: event-ingestion-canary
+      stableService: event-ingestion-stable
+      trafficRouting:
+        nginx:
+          stableIngress: event-ingestion-stable
+          annotationPrefix: nginx.ingress.kubernetes.io
+          additionalIngressAnnotations:
+            canary-by-header: X-Canary-Test  # Allow forced canary for testing
+
+      steps:
+        # Step 1: 10% traffic → 5-minute bake time → analyse
+        - setWeight: 10
+        - pause:
+            duration: 5m
+        - analysis:
+            templates:
+              - templateName: event-ingestion-health
+            args:
+              - name: service-name
+                value: event-ingestion-canary
+
+        # Step 2: 50% traffic → 5-minute bake time → analyse
+        - setWeight: 50
+        - pause:
+            duration: 5m
+        - analysis:
+            templates:
+              - templateName: event-ingestion-health
+
+        # Step 3: 100% (promote)
+        - setWeight: 100
+
+      # If any analysis fails → automatic abort + rollback to stable
+      abortScaleDownDelaySeconds: 30
+
+---
+###############################################################################
+# AnalysisTemplate – automated rollback triggers
+###############################################################################
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: event-ingestion-health
+  namespace: event-ingestion
+spec:
+  args:
+    - name: service-name
+  metrics:
+    # Metric 1: HTTP error rate < 1%
+    - name: error-rate
+      interval: 60s
+      count: 5
+      successCondition: result[0] < 0.01
+      failureLimit: 1
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring.svc.cluster.local:9090
+          query: |
+            sum(rate(http_requests_total{service="{{args.service-name}}",status=~"5.."}[2m]))
+            /
+            sum(rate(http_requests_total{service="{{args.service-name}}"}[2m]))
+
+    # Metric 2: p99 latency < 500ms
+    - name: p99-latency
+      interval: 60s
+      count: 5
+      successCondition: result[0] < 0.5
+      failureLimit: 1
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring.svc.cluster.local:9090
+          query: |
+            histogram_quantile(0.99,
+              sum(rate(http_request_duration_seconds_bucket{service="{{args.service-name}}"}[2m])) by (le)
+            )
+
+    # Metric 3: Kafka consumer lag < 10k messages
+    - name: kafka-consumer-lag
+      interval: 60s
+      count: 3
+      successCondition: result[0] < 10000
+      failureLimit: 2
+      provider:
+        prometheus:
+          address: http://prometheus.monitoring.svc.cluster.local:9090
+          query: |
+            sum(kafka_consumer_group_lag{group="event-ingestion"})

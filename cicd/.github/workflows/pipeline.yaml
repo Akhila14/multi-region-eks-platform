@@ -1,0 +1,273 @@
+###############################################################################
+# EventsPlatform – GitHub Actions Pipeline
+# Stages: PR → Staging → Production (Canary)
+# Secret Management: AWS Secrets Manager + External Secrets Operator
+###############################################################################
+
+name: CI/CD Pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.us-east-1.amazonaws.com
+  IMAGE_REPO: eventsplatform/event-ingestion
+  HELM_CHART: charts/event-ingestion
+  STAGING_CLUSTER: eventsplatform-staging-use1
+  PROD_CLUSTER: eventsplatform-prod-use1
+
+###############################################################################
+# PR Stage: Lint → Test → Build → SAST → Push to ECR
+###############################################################################
+jobs:
+  pr-checks:
+    name: "PR: Lint, Test, SAST, Build"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    permissions:
+      id-token: write   # Required for OIDC → AWS auth (no static keys)
+      contents: read
+      security-events: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go (adjust for your runtime)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: true
+
+      # ── Lint ──────────────────────────────────────────────────────────────
+      - name: Lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.59
+          args: --timeout=5m
+
+      # ── Unit Tests ────────────────────────────────────────────────────────
+      - name: Unit Tests
+        run: |
+          go test ./... -race -coverprofile=coverage.out -covermode=atomic
+          go tool cover -func=coverage.out
+
+      - name: Upload coverage
+        uses: codecov/codecov-action@v4
+        with:
+          file: coverage.out
+
+      # ── Authenticate to AWS via OIDC (no static credentials) ─────────────
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActionsRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      # ── Build container image ─────────────────────────────────────────────
+      - name: Set image metadata
+        id: meta
+        run: |
+          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-8)
+          echo "tag=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "image=${ECR_REGISTRY}/${IMAGE_REPO}:${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./Dockerfile
+          push: false   # push only after SAST passes
+          tags: ${{ steps.meta.outputs.image }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          load: true    # load into local daemon for scanning
+
+      # ── SAST: Trivy container scan ────────────────────────────────────────
+      - name: Trivy vulnerability scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: ${{ steps.meta.outputs.image }}
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          exit-code: "1"          # Fail pipeline on CRITICAL/HIGH CVEs
+          ignore-unfixed: true
+
+      - name: Upload Trivy SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy-results.sarif
+
+      # ── Semgrep SAST (code-level) ─────────────────────────────────────────
+      - name: Semgrep SAST
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: p/golang p/owasp-top-ten
+          auditOn: push
+
+      # ── Push to ECR (only if all checks pass) ────────────────────────────
+      - name: Push image to ECR
+        run: |
+          docker push ${{ steps.meta.outputs.image }}
+          # Also tag as branch name for traceability
+          docker tag ${{ steps.meta.outputs.image }} \
+            ${ECR_REGISTRY}/${IMAGE_REPO}:pr-${{ github.event.pull_request.number }}
+          docker push ${ECR_REGISTRY}/${IMAGE_REPO}:pr-${{ github.event.pull_request.number }}
+
+      - name: Comment image tag on PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `✅ Image built & scanned: \`${{ steps.meta.outputs.image }}\``
+            })
+
+###############################################################################
+# Staging Promotion (triggers on push to main after PR merge)
+###############################################################################
+  deploy-staging:
+    name: "Staging: Deploy + Smoke Tests"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    environment: staging
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set image tag
+        id: meta
+        run: echo "tag=$(echo ${{ github.sha }} | cut -c1-8)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActionsRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig for staging
+        run: |
+          aws eks update-kubeconfig \
+            --name ${{ env.STAGING_CLUSTER }} \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Helm lint
+        run: helm lint ${{ env.HELM_CHART }} -f ${{ env.HELM_CHART }}/values-staging.yaml
+
+      # ── Deploy to staging via Helm ────────────────────────────────────────
+      - name: Helm deploy to staging
+        run: |
+          helm upgrade --install event-ingestion ${{ env.HELM_CHART }} \
+            --namespace event-ingestion \
+            --create-namespace \
+            --values ${{ env.HELM_CHART }}/values-staging.yaml \
+            --set image.tag=${{ steps.meta.outputs.tag }} \
+            --set image.repository=${ECR_REGISTRY}/${IMAGE_REPO} \
+            --set deploymentAnnotations.gitSha=${{ github.sha }} \
+            --atomic \
+            --timeout 10m \
+            --wait
+
+      # ── Smoke Tests ───────────────────────────────────────────────────────
+      - name: Smoke tests
+        run: |
+          # Wait for rollout to complete
+          kubectl rollout status deployment/event-ingestion \
+            -n event-ingestion --timeout=5m
+
+          # Hit health endpoint
+          STAGING_LB=$(kubectl get svc event-ingestion -n event-ingestion \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+
+          for i in {1..10}; do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+              "http://${STAGING_LB}/health" --max-time 5)
+            if [ "$STATUS" = "200" ]; then
+              echo "Health check passed ✅"
+              break
+            fi
+            echo "Attempt $i failed (HTTP $STATUS), retrying..."
+            sleep 5
+          done
+
+          if [ "$STATUS" != "200" ]; then
+            echo "Smoke test failed ❌"
+            exit 1
+          fi
+
+      # ── Manual Approval Gate (configured in GitHub Environment protection) ─
+      # The "staging" environment requires approval from the on-call lead
+      # before the next job (deploy-prod) triggers. This is configured under:
+      # Settings → Environments → staging → Required reviewers
+
+###############################################################################
+# Production Promotion – Canary via Argo Rollouts
+# (prose description + config snippets; full YAML in kubernetes/manifests/)
+###############################################################################
+  deploy-prod:
+    name: "Production: Canary Rollout"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: deploy-staging
+    environment: production  # Requires second manual approval in GitHub Environments
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set image tag
+        id: meta
+        run: echo "tag=$(echo ${{ github.sha }} | cut -c1-8)" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/GitHubActionsRole
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig for prod
+        run: |
+          aws eks update-kubeconfig \
+            --name ${{ env.PROD_CLUSTER }} \
+            --region ${{ env.AWS_REGION }}
+
+      # Argo Rollouts kubectl plugin is used to update the image.
+      # The Rollout CRD (see kubernetes/manifests/rollout.yaml) defines:
+      #   10% → wait 5min → analyse → 50% → wait 5min → analyse → 100%
+      - name: Install Argo Rollouts kubectl plugin
+        run: |
+          curl -Lo /usr/local/bin/kubectl-argo-rollouts \
+            https://github.com/argoproj/argo-rollouts/releases/latest/download/kubectl-argo-rollouts-linux-amd64
+          chmod +x /usr/local/bin/kubectl-argo-rollouts
+
+      - name: Set new image on Rollout
+        run: |
+          kubectl argo rollouts set image event-ingestion \
+            event-ingestion=${ECR_REGISTRY}/${IMAGE_REPO}:${{ steps.meta.outputs.tag }} \
+            -n event-ingestion
+
+      - name: Watch Rollout progress
+        run: |
+          kubectl argo rollouts status event-ingestion \
+            -n event-ingestion --timeout 30m
+
+      # If the AnalysisTemplate fails (error rate > 1%, p99 latency > 500ms),
+      # Argo Rollouts automatically aborts and rolls back. No human action needed.
